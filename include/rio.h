@@ -1,6 +1,7 @@
 #ifndef RKIT_IO_H_
 #define RKIT_IO_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -12,12 +13,25 @@ extern "C" {
  * @file rio.h
  * @brief 非阻塞 read(2) / write(2) 的薄封装。
  *
- * 只做单次系统调用,并在内部对 EINTR 自动重试。封装不修改 fd 的阻塞模式,
- * 也不保证写完或读满:调用方需自行把 fd 设为非阻塞,并根据返回值处理部分
- * 读写与 EAGAIN/EWOULDBLOCK。
+ * IoRead / IoWrite 只做单次系统调用，并在内部对 EINTR 自动重试；它们不修改
+ * fd 的阻塞模式，也不保证写完或读满。调用方可以根据返回值处理部分读写与
+ * EAGAIN/EWOULDBLOCK。IoSetNonBlocking 用于显式设置或清除 O_NONBLOCK。
  *
- * @warning 传入阻塞 fd 时,本模块的函数会阻塞,与非阻塞语义不符。
+ * @warning 对阻塞 fd 调用 IoRead / IoWrite 时会阻塞，与非阻塞语义不符。
  */
+
+/**
+ * @brief 设置或清除 fd 的 O_NONBLOCK 标志。
+ *
+ * @param[in] fd     文件描述符。
+ * @param[in] enable true 设为非阻塞，false 改回阻塞。
+ *
+ * @return 成功返回 0；失败返回 -1 并保留 errno。
+ *
+ * @note 只修改 O_NONBLOCK，不影响其它文件状态标志。
+ * @note 幂等；fd 无效时由 fcntl(2) 返回 EBADF。
+ */
+int IoSetNonBlocking(int fd, bool enable);
 
 /**
  * @brief 从 fd 读取数据,单次 read(2),遇到 EINTR 自动重试。

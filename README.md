@@ -1,24 +1,26 @@
 # rkit
 
-轻量级 C 工具箱。以模块化方式提供一组可独立使用的通用工具,首个模块是基于 `poll(2)` 的事件监听池 `mypoll`。C17,无第三方依赖,并附带 CTest 测试。
+轻量级 C 工具箱。以模块化方式提供一组可独立使用的通用工具，首个模块是基于 `poll(2)` 的就绪通知池 `mypoll`。C17，无第三方依赖，并附带 CTest 测试。
 
 ## 模块
 
 | 模块 | 公开头文件 | 文档 | 说明 |
 |---|---|---|---|
-| mypoll | [`include/mypoll.h`](include/mypoll.h) | [`docs/mypoll.md`](docs/mypoll.md) | 基于 `poll(2)` 的事件监听池 |
+| mypoll | [`include/mypoll.h`](include/mypoll.h) | [`docs/mypoll.md`](docs/mypoll.md) | 基于 `poll(2)` 的就绪通知池 |
 | io | [`include/rio.h`](include/rio.h) | [`docs/io.md`](docs/io.md) | 非阻塞 `read(2)` / `write(2)` 薄封装 |
-| serial | [`include/rserial.h`](include/rserial.h) | [`docs/serial.md`](docs/serial.md) | 串口打开与 8N1 配置封装 |
+| serial | [`include/rserial.h`](include/rserial.h) | [`docs/serial.md`](docs/serial.md) | 串口打开与可配置参数封装 |
 
 新增工具按 [新增工具约定](#新增工具约定) 接入,并在此表登记。
 
 ## mypoll 特性
 
-- 基于 `poll(2)` 的事件监听池,注册 `(fd, events)` 组合后由回调统一分发
-- 同一个 fd 可用不同 `events` 注册多个监听项
-- 就绪事件**快照分发**,回调内可安全地增删监听项
-- 出错 fd(`POLLERR`/`POLLHUP`/`POLLNVAL`)自动移出监听池并回传,交由调用方关闭
-- C 静态库 + CTest 测试,内置 clang-format / clang-tidy / clangd 配置
+- 基于 `poll(2)` 的就绪通知池，每个 fd 注册一次并绑定自己的回调与 context
+- 读 / 写 / 读写三种模式，`PollerMod` 可在运行中切换兴趣
+- 就绪项按内部 id 快照分发，回调内可安全 `PollerAdd` / `PollerMod` / `PollerDel`
+- `POLLERR` / `POLLHUP` 交给回调处理；`POLLNVAL` 在回调后自动移除
+- 多个独立句柄，不依赖全局状态；同一句柄非线程安全
+- 不做读写缓冲，库内不输出日志
+- C 静态库 + CTest 测试，内置 clang-format / clang-tidy / clangd 配置
 
 ## 目录结构
 
@@ -81,47 +83,71 @@ cmake --build build --target test_poll
 
 ## 快速上手
 
-从标准输入读取并回显,遇到出错 fd 则关闭退出:
+从标准输入读取并回显，遇到关闭或错误则退出：
 
 ```c
 #include "mypoll.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
 
-static void OnEvent(int fd, short revents, void *user_data) {
-    (void)user_data;
+static int running = 1;
+
+static void OnEvent(Poller *poller, PollerEvent event, void *context) {
+    (void)context;
     char buf[256];
-    if (revents & POLLIN) {
-        ssize_t n = read(fd, buf, sizeof(buf));
+
+    if (event.invalid) {
+        /* fd 已失效，库会在回调后自动移除该项 */
+        running = 0;
+        return;
+    }
+
+    if (event.error) {
+        PollerDel(poller, event.fd);
+        close(event.fd);
+        running = 0;
+        return;
+    }
+
+    if (event.readable) {
+        ssize_t n = read(event.fd, buf, sizeof(buf));
         if (n > 0) {
             write(STDOUT_FILENO, buf, (size_t)n);
+        } else if (n == 0 ||
+                   (errno != EAGAIN && errno != EWOULDBLOCK)) {
+            PollerDel(poller, event.fd);
+            close(event.fd);
+            running = 0;
+            return;
         }
+    }
+
+    if (event.hangup) {
+        PollerDel(poller, event.fd);
+        close(event.fd);
+        running = 0;
     }
 }
 
 int main(void) {
-    if (PollerCreate(16) != 0) {
+    Poller *poller = PollerCreate(16);
+    if (poller == NULL) {
         return 1;
     }
-    if (PollerAdd(STDIN_FILENO, POLLIN, NULL) != 0) {
-        PollerDestory();
+    if (PollerAdd(poller, STDIN_FILENO, kPollerRead, OnEvent, NULL) != 0) {
+        PollerDestroy(poller);
         return 1;
     }
 
-    for (;;) {
-        int err_fd = -1;
-        int ret = PollerRun(-1, OnEvent, &err_fd);
-        if (ret == 1) {  /* 有 fd 出错,已移出监听池 */
-            close(err_fd);
-            break;
-        }
-        if (ret < 0) {
+    while (running) {
+        if (PollerRun(poller, -1) < 0) {
             break;
         }
     }
 
-    PollerDestory();
+    PollerDestroy(poller);
     return 0;
 }
 ```
@@ -140,8 +166,8 @@ project(myapp LANGUAGES C)
 
 include(FetchContent)
 FetchContent_Declare(rkit
-    GIT_REPOSITORY git@github.com:you/rkit.git
-    GIT_TAG v2.2.0
+    GIT_REPOSITORY git@github.com:rangersly/rkit.git
+    GIT_TAG main
 )
 FetchContent_MakeAvailable(rkit)
 
@@ -155,10 +181,11 @@ target_link_libraries(myapp PRIVATE rkit::rkit)
 #include <mypoll.h>
 
 int main(void) {
-    if (PollerCreate(16) != 0) {
+    Poller *poller = PollerCreate(16);
+    if (poller == NULL) {
         return 1;
     }
-    PollerDestory();
+    PollerDestroy(poller);
     return 0;
 }
 ```
@@ -181,11 +208,13 @@ cmake --build build --target help
 
 ### 固定版本
 
-需要可复现构建时用提交哈希:
+需要可复现构建时用发布 tag 或提交哈希：
 
 ```cmake
 GIT_TAG <commit-hash>
 ```
+
+上面的 `GIT_TAG main` 只用于跟随最新代码；生产环境建议固定到 tag 或 commit。
 
 修改本仓库并提交后，如果消费方没有自动更新，删除缓存再重新配置:
 
@@ -237,20 +266,28 @@ cmake --build build --target help
 
 | 接口 | 说明 |
 |---|---|
-| `int PollerCreate(nfds_t max_fds)` | 创建(或重建)全局监听池 |
-| `void PollerDestory(void)` | 释放监听池,可重复调用 |
-| `int PollerAdd(int fd, short events, void *user_data)` | 注册一个 `(fd, events)` 监听项 |
-| `int PollerDel(int fd, short events)` | 按 `(fd, events)` 注销监听项 |
-| `int PollerRun(int timeout_ms, PollerCb callback, int *err_fd)` | 等待并分发就绪事件 |
+| `Poller *PollerCreate(size_t max_items)` | 创建独立监听池 |
+| `void PollerDestroy(Poller *poller)` | 销毁监听池；回调内调用会延迟释放 |
+| `int PollerResize(Poller *poller, size_t max_items)` | 调整最大注册项数，保留已有注册和 id |
+| `int PollerAdd(Poller *poller, int fd, PollerMode mode, PollerCallback callback, void *context)` | 注册 fd、模式和每 fd 回调 |
+| `int PollerMod(Poller *poller, int fd, PollerMode mode)` | 修改 fd 的读写兴趣 |
+| `int PollerDel(Poller *poller, int fd)` | 注销 fd，不关闭 fd、不释放 context |
+| `int PollerRun(Poller *poller, int timeout_ms)` | 等待并分发就绪事件，返回就绪项数 |
 
 ### 返回码
 
-| 函数 | 返回码 | 含义 |
+统一采用 `0` 成功、`-1` 失败并设置 `errno` 的风格：
+
+| 函数 | 返回 | 常见 `errno` |
 |---|---|---|
-| `PollerCreate` | `-1` | `max_fds` 为 0 或内存申请失败 |
-| `PollerAdd` | `-1` / `-2` / `-3` | 未创建 / 已满 / 已存在相同 `(fd, events)` |
-| `PollerDel` | `-1` / `-2` | 未创建 / 未找到匹配项 |
-| `PollerRun` | `-1` / `-2` / `1` | 未创建或回调为空 / `poll` 出错 / 存在出错 fd |
+| `PollerCreate` | `NULL` | `EINVAL` / `ENOMEM` |
+| `PollerResize` | `0` / `-1` | `EINVAL` / `EBUSY` / `ECANCELED` / `ENOMEM` |
+| `PollerAdd` | `0` / `-1` | `EINVAL` / `EEXIST` / `ENOSPC` / `EOVERFLOW` / `ECANCELED` |
+| `PollerMod` | `0` / `-1` | `EINVAL` / `ENOENT` / `ECANCELED` |
+| `PollerDel` | `0` / `-1` | `EINVAL` / `ENOENT` / `ECANCELED` |
+| `PollerRun` | `>=0` 就绪项数 / `-1` | `EINVAL` / `EBUSY` / `ECANCELED` / `poll(2)` 的错误 |
+
+`PollerRun` 返回的是本轮 `poll(2)` 报告的就绪项数，不等于回调次数；被前面回调删除的项会被跳过。
 
 ## io API 概览
 
@@ -258,10 +295,11 @@ cmake --build build --target help
 
 | 接口 | 说明 |
 |---|---|
+| `int IoSetNonBlocking(int fd, bool enable)` | 设置或清除 `O_NONBLOCK` |
 | `ssize_t IoRead(int fd, void *buf, size_t len)` | 单次 `read(2)`,EINTR 自动重试 |
 | `ssize_t IoWrite(int fd, const void *buf, size_t len)` | 单次 `write(2)`,EINTR 自动重试 |
 
-成功返回字节数,失败返回 `-1` 并保留 `errno`;`errno` 为 `EAGAIN` / `EWOULDBLOCK` 表示非阻塞 fd 暂时不可读/可写。封装不设置 `O_NONBLOCK`,也不保证读满或写完。
+`IoRead` / `IoWrite` 成功返回字节数,失败返回 `-1` 并保留 `errno`;`errno` 为 `EAGAIN` / `EWOULDBLOCK` 表示非阻塞 fd 暂时不可读/可写。封装不自动设置 `O_NONBLOCK`,也不保证读满或写完。
 
 ## serial API 概览
 
@@ -269,9 +307,12 @@ cmake --build build --target help
 
 | 接口 | 说明 |
 |---|---|
-| `int SerialOpen(const char *path, int baud)` | 非阻塞打开串口并配置为原始模式 8N1、无流控 |
+| `int SerialConfigInit(SerialConfig *config, int baud)` | 填充默认配置 |
+| `int SerialOpen(const char *path, const SerialConfig *config)` | 打开并配置串口 |
+| `int SerialConfigure(int fd, const SerialConfig *config)` | 运行时重新配置 |
+| `int SerialFlush(int fd, bool input, bool output)` | 刷新输入/输出队列 |
 
-成功返回 fd,失败返回 `-1` 并保留 `errno`。`baud` 为整数,仅支持 9600/19200/38400/57600/115200,其他值返回 `EINVAL`。打开标志为 `O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC`;返回的 fd 可直接配合 `IoRead` / `IoWrite` 与监听池使用。
+`SerialConfig` 支持数据位、校验位、停止位、流控和阻塞/非阻塞模式。默认配置为 8N1、无流控、非阻塞。支持的整数波特率包括 9600、19200、38400、57600、115200、230400、460800、921600 等；不支持的速率返回 `EINVAL`。返回的 fd 可直接配合 `IoRead` / `IoWrite` 与监听池使用。
 
 ## 新增工具约定
 
@@ -308,7 +349,7 @@ clang-tidy -p build src/mypoll.c src/io.c src/serial.c tests/test_poll.c tests/t
 |---|---|---|
 | 类型 / 结构体 / typedef | `CamelCase` | `Poller` |
 | 函数 | `CamelCase` | `PollerCreate` |
-| 变量 / 参数 / 成员 | `snake_case` | `user_data`, `nfds` |
+| 变量 / 参数 / 成员 | `snake_case` | `context`, `count` |
 | 宏 | `UPPER_CASE` | `RKIT_MYPOLL_H_`, `RKIT_ARRAY_H_` |
 | 文件 | `lower_snake_case` | `mypoll.h`, `rarray.h` |
 
@@ -316,9 +357,14 @@ clang-tidy -p build src/mypoll.c src/io.c src/serial.c tests/test_poll.c tests/t
 
 ## 设计约束
 
-- **全局单例**:监听池持有全局静态状态,同一进程内仅一个;`PollerCreate` 会覆盖式重建。
-- **非线程安全**:多线程使用需自行加锁。
-- **fd 所有权**:库只维护监听关系,不负责打开或关闭 fd;关闭前应先 `PollerDel`,或依赖 `PollerRun` 的自动移除。
+- **独立句柄**：每个 `PollerCreate` 返回独立监听池，同一进程可以有多个互不影响的事件循环。
+- **非线程安全**：同一个 `Poller` 不应被多个线程同时使用；不同句柄之间互不共享状态。
+- **fd 所有权**：库只维护监听关系，不负责打开或关闭 fd。关闭 fd 前必须先 `PollerDel`。
+- **context 所有权**：库只保存 `context` 指针，不复制、不释放。释放 context 前必须先 `PollerDel`。
+- **水平触发**：`POLLIN` / `POLLOUT` 都是水平触发。写兴趣按需开启，缓冲冲完后及时 `PollerMod` 回只读。
+- **不缓冲**：库不替调用方读写数据，也不维护收发缓冲。
+- **错误事件**：`POLLERR` / `POLLHUP` 交给回调处理；`POLLNVAL` 在回调后自动移除。
+- **空池**：`PollerRun(poller, -1)` 在没有任何注册项时立即返回 `0`，调用方应避免无条件循环造成忙等。
 
 ## 编辑器支持(clangd)
 

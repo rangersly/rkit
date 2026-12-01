@@ -17,14 +17,6 @@ static void ShowTest(int test) {
     }
 }
 
-static int SetNonBlocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) {
-        return -1;
-    }
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
 int main(void) {
     printf("==================\n");
     printf("===Test io running===\n");
@@ -48,13 +40,31 @@ int main(void) {
     close(p[0]);
     close(p[1]);
 
+    printf("\n---O_NONBLOCK 设置---\n");
+    int flags;
+    errno = 0;
+    printf("无效 fd 设置非阻塞返回 EBADF : ");
+    ShowTest(IoSetNonBlocking(-1, true) == -1 && errno == EBADF);
+
     printf("\n---非阻塞无数据---\n");
     if (pipe(p) != 0) {
         perror("pipe");
         return 1;
     }
     printf("设置读端非阻塞 : ");
-    ShowTest(SetNonBlocking(p[0]) == 0);
+    ShowTest(IoSetNonBlocking(p[0], true) == 0);
+    flags = fcntl(p[0], F_GETFL, 0);
+    printf("读端带 O_NONBLOCK : ");
+    ShowTest(flags >= 0 && (flags & O_NONBLOCK) != 0);
+
+    printf("清除读端非阻塞 : ");
+    ShowTest(IoSetNonBlocking(p[0], false) == 0);
+    flags = fcntl(p[0], F_GETFL, 0);
+    printf("读端已无 O_NONBLOCK : ");
+    ShowTest(flags >= 0 && (flags & O_NONBLOCK) == 0);
+
+    printf("重新设置读端非阻塞 : ");
+    ShowTest(IoSetNonBlocking(p[0], true) == 0);
     errno = 0;
     printf("空 pipe IoRead 返回 EAGAIN : ");
     ShowTest(IoRead(p[0], buf, sizeof(buf)) == -1 &&
@@ -84,7 +94,7 @@ int main(void) {
         return 1;
     }
     printf("设置写端非阻塞 : ");
-    ShowTest(SetNonBlocking(p[1]) == 0);
+    ShowTest(IoSetNonBlocking(p[1], true) == 0);
     static char chunk[5000];
     int partial_seen = 0;
     for (;;) {
